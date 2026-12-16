@@ -51,6 +51,7 @@
 // returned when allocating memory and passed in when freeing it via trackers.
 //
 
+#include "uvm_ariadne_policy.h"
 #include "uvm_forward_decl.h"
 #include "uvm_lock.h"
 #include "uvm_processors.h"
@@ -317,6 +318,7 @@ struct uvm_gpu_chunk_struct
     // uvm_pmm_gpu_mark_root_chunk_used_with_key(). A larger value denotes a
     // more recently useful chunk (and is therefore less attractive to evict).
     NvU64 ariadne_key;
+    NvU64 ariadne_access_time;
 };
 
 typedef struct uvm_gpu_root_chunk_struct
@@ -412,10 +414,16 @@ typedef struct uvm_pmm_gpu_struct
     {
         struct work_struct work;
         const uvm_fault_service_batch_context_t *batch;
-        NvU64 pressure_until_ns;
+        NvU64 batch_time;
+        NvU64 last_aged_service;
+        uvm_ariadne_free_roots_t free_roots;
         NvU64 pre_evictions;
         NvU64 managed_bytes;
         bool stopping;
+        bool servicing_faults;
+        bool unpin_started;
+        bool unpin_in_progress;
+        struct completion unpin_done;
     } ariadne;
 } uvm_pmm_gpu_t;
 
@@ -430,9 +438,17 @@ void uvm_pmm_gpu_deinit(uvm_pmm_gpu_t *pmm);
 
 // Call outside VA-block/PMM locks. end must precede fault-cache reuse, VA-space
 // unlock, and GPU release, including on every error/cancellation path.
+bool uvm_pmm_gpu_ariadne_batch_enter(uvm_pmm_gpu_t *pmm);
 void uvm_pmm_gpu_ariadne_batch_begin(uvm_pmm_gpu_t *pmm,
                                     const uvm_fault_service_batch_context_t *batch);
+bool uvm_pmm_gpu_ariadne_pre_evict(uvm_pmm_gpu_t *pmm);
+void uvm_pmm_gpu_ariadne_wait_pre_evict(uvm_pmm_gpu_t *pmm);
 void uvm_pmm_gpu_ariadne_batch_end(uvm_pmm_gpu_t *pmm);
+void uvm_pmm_gpu_ariadne_batch_finish(uvm_pmm_gpu_t *pmm);
+bool uvm_pmm_gpu_ariadne_batch_commit(uvm_pmm_gpu_t *pmm);
+extern unsigned uvm_ariadne_eviction_enable;
+extern unsigned uvm_perf_fhp;
+
 bool uvm_pmm_gpu_ariadne_supported(uvm_pmm_gpu_t *pmm);
 
 static uvm_chunk_size_t uvm_gpu_chunk_get_size(uvm_gpu_chunk_t *chunk)
@@ -611,9 +627,12 @@ void uvm_pmm_gpu_root_chunk_unlock(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *roo
 void uvm_pmm_gpu_mark_root_chunk_used(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk);
 // Update the ARIADNE recency/locality score and place the root on the used
 // eviction list. Callers may pass zero to retain stock-LRU behaviour.
+void uvm_pmm_gpu_ariadne_chunk_populated(uvm_pmm_gpu_t *pmm,
+                                         uvm_gpu_chunk_t *chunk,
+                                         bool first_allocation);
 void uvm_pmm_gpu_mark_root_chunk_used_with_key(uvm_pmm_gpu_t *pmm,
                                                uvm_gpu_chunk_t *chunk,
-                                               NvU64 key);
+                                               NvU64 sharing_bias);
 
 // Mark an allocated user chunk as unused
 void uvm_pmm_gpu_mark_root_chunk_unused(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk);

@@ -1882,6 +1882,11 @@ static void remove_gpu_va_space(uvm_gpu_va_space_t *gpu_va_space,
     atomic_inc(&va_space->gpu_va_space_deferred_free.num_pending);
 
     gpu = gpu_va_space->gpu;
+    uvm_spin_lock(&gpu->pmm.list_lock);
+    memset(&gpu->ariadne_sd_window, 0, sizeof(gpu->ariadne_sd_window));
+    memset(&gpu->ariadne_sd_change_window, 0, sizeof(gpu->ariadne_sd_change_window));
+    gpu->ariadne_pressure = UVM_ARIADNE_PRESSURE_IDLE;
+    uvm_spin_unlock(&gpu->pmm.list_lock);
 
     uvm_processor_mask_clear(&va_space->registered_gpu_va_spaces, gpu->id);
     va_space->gpu_va_spaces[uvm_id_gpu_index(gpu->id)] = NULL;

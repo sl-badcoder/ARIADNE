@@ -112,19 +112,17 @@ typedef struct
     // Pages that have been evicted to sysmem
     uvm_page_mask_t evicted;
 
-    // Access history and most recent eviction on this GPU, under the block lock.
-    uvm_ariadne_utlb_history_t ariadne_history;
-    NvU64 ariadne_last_eviction;
-
     // Embedded working-set entry: no raw VA-space references or separately
     // allocated list nodes. Accounting and links are under gpu->pmm.list_lock.
     struct list_head ariadne_active_node;
+    struct list_head ariadne_pin_node;
+    uvm_va_block_t *ariadne_block;
+    bool ariadne_mapped;
     NvU64 ariadne_active_bytes;
-    NvU64 ariadne_last_active;
     NvU64 ariadne_pin_deadline;
     NvU8 ariadne_pin_epochs;
     bool ariadne_resident;
-    uvm_page_mask_t ariadne_pinned_pages;
+    bool ariadne_thrashed;
 
     // Array of naturally-aligned chunks. Each chunk has the largest possible
     // size which can fit within the block, so they are not uniform size.
@@ -293,6 +291,9 @@ struct uvm_va_block_struct
 
     // Lock protecting the block. See the comment at the top of uvm.c.
     uvm_mutex_t lock;
+
+    uvm_ariadne_utlb_history_t ariadne_history;
+    atomic64_t ariadne_last_migration;
 
     // Parent managed range. Managed blocks have this set. HMM blocks will have
     // managed_range set to NULL and hmm.va_space set instead. Dead blocks that
@@ -996,6 +997,8 @@ NV_STATUS uvm_va_block_set_preferred_location_locked(uvm_va_block_t *va_block,
                                                      uvm_va_block_context_t *va_block_context,
                                                      uvm_va_block_region_t region);
 
+void uvm_va_block_queue_eviction_mappings(uvm_va_block_t *va_block);
+
 // Maps the given processor to all resident pages in this block, as allowed by
 // location and policy. Waits for the operation to complete before returning.
 // This function should only be called with managed va_blocks.
@@ -1309,6 +1312,15 @@ NV_STATUS uvm_va_block_cpu_fault(uvm_va_block_t *va_block,
 // GPU is chosen as the destination and the source is a HMM CPU page that can't
 // be migrated. In that case, uvm_va_block_select_residency() should be called
 // with 'hmm_migratable' set to true so that system memory will be selected.
+NV_STATUS uvm_va_block_service_prepare_ariadne(uvm_va_block_t *block,
+                                                uvm_va_block_retry_t *retry,
+                                                uvm_service_block_context_t *service);
+NV_STATUS uvm_va_block_service_complete_locked(uvm_gpu_t *gpu,
+                                                uvm_va_block_t *block,
+                                                uvm_va_block_retry_t *retry,
+                                                uvm_service_block_context_t *service,
+                                                bool prepared);
+
 NV_STATUS uvm_va_block_service_locked(uvm_gpu_t *gpu,
                                       uvm_va_block_t *va_block,
                                       uvm_va_block_retry_t *block_retry,

@@ -80,23 +80,6 @@ uvm_perf_thrashing_hint_t uvm_perf_thrashing_get_hint(uvm_va_block_t *va_block,
                                                       NvU64 address,
                                                       uvm_processor_id_t requester);
 
-// Replayable fault entry point. Applies native mitigation or installs a
-// bounded CPU pin for an eligible recently evicted page, under the block and
-// VA space locks. The normal delayed worker unmaps and releases the pin.
-NV_STATUS uvm_perf_thrashing_ariadne_hint(uvm_va_block_t *va_block,
-                                          uvm_va_block_context_t *va_block_context,
-                                          NvU64 address,
-                                          uvm_gpu_t *gpu,
-                                          uvm_fault_access_type_t access_type,
-                                          uvm_perf_thrashing_hint_t *out_hint);
-
-// Remove synthetic mappings before BLOCK_SHRINK destroys their descriptors.
-// Caller holds the VA space write lock and VA block mutex.
-NV_STATUS uvm_perf_thrashing_ariadne_prepare_split(uvm_va_block_t *va_block,
-                                           uvm_va_block_context_t *va_block_context);
-// Called after GPU mappings are removed, before its block state is freed.
-void uvm_perf_thrashing_ariadne_remove_gpu(uvm_va_block_t *va_block, uvm_gpu_id_t gpu_id);
-
 // Obtain a pointer to a mask with the processors that are thrashing on the
 // given page. This function assumes that thrashing has been just reported on
 // the page. It will fail otherwise.

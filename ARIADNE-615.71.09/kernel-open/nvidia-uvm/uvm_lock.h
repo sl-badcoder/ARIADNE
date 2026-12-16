@@ -760,6 +760,14 @@ bool __uvm_locking_initialized(void);
         nv_mmap_read_lock(_mm);                         \
     })
 
+#define uvm_down_read_mmap_trylock(mm) ({               \
+        typeof(mm) _mm = (mm);                          \
+        int locked = nv_mmap_read_trylock(_mm);          \
+        if (locked)                                    \
+            uvm_record_lock_mmap_lock_read(_mm);        \
+        locked;                                        \
+    })
+
 #define uvm_up_read_mmap_lock(mm) ({                    \
         typeof(mm) _mm = (mm);                          \
         nv_mmap_read_unlock(_mm);                       \
@@ -946,6 +954,7 @@ typedef struct
 #if UVM_IS_DEBUG()
     uvm_lock_order_t lock_order;
 #endif
+    NvU64 acquisitions;
 } uvm_mutex_t;
 
 // Note that this is a macro, not an inline or static function so the
@@ -980,6 +989,7 @@ typedef struct
 #define uvm_mutex_init(mutex, order) ({                \
         uvm_mutex_t *mutex_ ## order = (mutex);        \
         mutex_init(&mutex_ ## order->m);               \
+        mutex_ ## order->acquisitions = 0;            \
         uvm_lock_debug_init(mutex, order);             \
         uvm_assert_mutex_unlocked(mutex);              \
     })
@@ -989,6 +999,7 @@ typedef struct
         uvm_assert_mutex_interrupts();                          \
         uvm_record_lock(_mutex, UVM_LOCK_FLAGS_MODE_EXCLUSIVE); \
         mutex_lock(&_mutex->m);                                 \
+        ++_mutex->acquisitions;                                 \
         uvm_assert_mutex_locked(_mutex);                        \
     })
 
@@ -998,8 +1009,10 @@ typedef struct
 // nesting. This should be extremely rare and *_nested helpers will only be
 // added as needed.
 #define uvm_mutex_lock_nested(mutex) ({         \
+        typeof(mutex) _mutex = (mutex);         \
         uvm_assert_mutex_interrupts();          \
-        mutex_lock_nested(&(mutex)->m, 1);      \
+        mutex_lock_nested(&_mutex->m, 1);       \
+        ++_mutex->acquisitions;                 \
     })
 
 #define uvm_mutex_trylock(mutex) ({                                                      \
@@ -1009,8 +1022,10 @@ typedef struct
         locked = mutex_trylock(&_mutex->m);                                              \
         if (locked == 0)                                                                 \
             uvm_record_unlock(_mutex, UVM_LOCK_FLAGS_MODE_EXCLUSIVE);                    \
-        else                                                                             \
+        else {                                                                           \
+            ++_mutex->acquisitions;                                                      \
             uvm_assert_mutex_locked(_mutex);                                             \
+        }                                                                                \
         locked;                                                                          \
     })
 

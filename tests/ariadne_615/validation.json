@@ -17,5 +17,24 @@
   "native_linux_kbuild_modpost_completed": false,
   "cuda_smoke_test_compiled": false,
   "driver_loaded_on_gpu": false,
-  "runtime_or_performance_validated": false
+  "runtime_or_performance_validated": false,
+  "reproduction_cross_check": {
+    "date": "2026-12-16",
+    "target": "x86_64-linux-gnu",
+    "host": "macOS",
+    "kernel_headers": "Ubuntu 6.8.0-31.31",
+    "compiler": "Clang 21.1.6",
+    "uvm_translation_units_compiled": {
+      "debug": 118,
+      "release": 118
+    },
+    "unresolved_internal_uvm_or_ariadne_symbols": [],
+    "symbol_check": "Compared ELF object undefined global symbols against definitions across all compiled objects",
+    "policy_tests": "PASS with address and undefined-behavior sanitizers",
+    "original_sharing_counter_differential_inputs": 100000,
+    "source_fingerprint_sha256": "79ecbc440f11e98fbfba9125feaca040b5a4bfe5acb5dc430f08fe1e14adbf9f",
+    "fingerprint_method": "Sorted kernel-open/nvidia-uvm .c/.h/.Kbuild files and kernel-open/common/inc/nv-mm.h; concatenate relative-to-kernel-open path, NUL, file bytes, NUL; SHA256",
+    "native_linux_kbuild_modpost_completed": false,
+    "gpu_validation": "Delegated to the separate GPU machine"
+  }
 }

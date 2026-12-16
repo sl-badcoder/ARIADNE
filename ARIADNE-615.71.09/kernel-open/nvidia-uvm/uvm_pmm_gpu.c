@@ -179,9 +179,10 @@
 #include "uvm_perf_ariadne.h"
 
 // Score only USED roots; retain the priority of unused/discarded memory.
-static unsigned uvm_ariadne_eviction_enable = 1;
+unsigned uvm_ariadne_eviction_enable = 1;
 module_param(uvm_ariadne_eviction_enable, uint, S_IRUGO);
-static unsigned uvm_perf_fhp = 1;
+module_param_named(uvm_perf_SDaware, uvm_ariadne_eviction_enable, uint, S_IRUGO);
+unsigned uvm_perf_fhp = 1;
 module_param(uvm_perf_fhp, uint, S_IRUGO);
 
 static int uvm_global_oversubscription = 1;
@@ -841,6 +842,7 @@ static void merge_gpu_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 
     // A split root no longer has one whole-block sharing score.
     chunk->ariadne_key = 0;
+    chunk->ariadne_access_time = 0;
 
     uvm_spin_unlock(&pmm->list_lock);
 
@@ -1189,12 +1191,8 @@ static NV_STATUS evict_root_chunk_from_va_block(uvm_pmm_gpu_t *pmm,
 
     status = uvm_va_block_evict_chunks(va_block, gpu, &root_chunk->chunk, &tracker);
 
-    if (status == NV_OK) {
+    if (status == NV_OK)
         uvm_perf_ariadne_record_eviction(gpu, va_block);
-        uvm_spin_lock(&pmm->list_lock);
-        pmm->ariadne.pressure_until_ns = nv_ktime_get_raw_ns() + 500000000ULL;
-        uvm_spin_unlock(&pmm->list_lock);
-    }
 
     uvm_mutex_unlock(&va_block->lock);
 
@@ -1358,6 +1356,7 @@ static NV_STATUS evict_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root
 
     chunk->is_zero = false;
     chunk->ariadne_key = 0;
+    chunk->ariadne_access_time = 0;
 
     uvm_spin_unlock(&pmm->list_lock);
 
@@ -1468,16 +1467,31 @@ void uvm_pmm_gpu_mark_root_chunk_used(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk
     root_chunk_update_eviction_list(pmm, chunk, UVM_PMM_ALLOC_LIST_USED);
 }
 
+void uvm_pmm_gpu_ariadne_chunk_populated(uvm_pmm_gpu_t *pmm,
+                                         uvm_gpu_chunk_t *chunk,
+                                         bool first_allocation)
+{
+    if (!uvm_pmm_gpu_ariadne_supported(pmm))
+        return;
+
+    uvm_spin_lock(&pmm->list_lock);
+    chunk->ariadne_access_time = pmm->ariadne.batch_time;
+    if (first_allocation)
+        uvm_ariadne_note_first_chunk(&pmm->ariadne.free_roots);
+    uvm_spin_unlock(&pmm->list_lock);
+}
+
 void uvm_pmm_gpu_mark_root_chunk_used_with_key(uvm_pmm_gpu_t *pmm,
                                                uvm_gpu_chunk_t *chunk,
-                                               NvU64 key)
+                                               NvU64 sharing_bias)
 {
     uvm_gpu_root_chunk_t *root_chunk = root_chunk_from_chunk(pmm, chunk);
 
     // Scores are protected by list_lock together with the allocation lists.
     // Keep the stock mark-used entry point as the compatibility path.
     uvm_spin_lock(&pmm->list_lock);
-    root_chunk->chunk.ariadne_key = key;
+    root_chunk->chunk.ariadne_access_time = pmm->ariadne.batch_time;
+    root_chunk->chunk.ariadne_key = (pmm->ariadne.batch_time >> 10) + sharing_bias;
     UVM_ASSERT(uvm_gpu_chunk_get_size(&root_chunk->chunk) == UVM_CHUNK_SIZE_MAX);
     UVM_ASSERT(uvm_gpu_chunk_is_user(&root_chunk->chunk));
     UVM_ASSERT(root_chunk->chunk.state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED ||
@@ -1517,22 +1531,20 @@ static uvm_pmm_alloc_list_t get_alloc_list(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *
     return UVM_PMM_ALLOC_LIST_COUNT;
 }
 
-// This check reads only immutable fault identities while list_lock keeps the
-// borrowed cache published. No fixed batch-size limit or address-zero sentinel.
+// The sorted batch cache stays published until the fault handler drains PMM work.
 static bool ariadne_chunk_in_batch(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
 {
     const uvm_fault_service_batch_context_t *batch = pmm->ariadne.batch;
+    NvU64 block_number;
     NvU32 i;
 
     uvm_assert_spinlock_locked(&pmm->list_lock);
-    if (!batch || !chunk->va_block || !uvm_perf_ariadne_enabled())
+    if (!batch || !chunk->va_block)
         return false;
 
-    for (i = 0; i < batch->num_coalesced_faults; ++i) {
-        const uvm_fault_buffer_entry_t *fault = batch->ordered_fault_cache[i];
-        if (fault->gpu == uvm_pmm_to_gpu(pmm) && fault->va_space == chunk->va_space &&
-            UVM_ALIGN_DOWN(fault->fault_address, UVM_VA_BLOCK_SIZE) ==
-                UVM_ALIGN_DOWN(chunk->va_block->start, UVM_VA_BLOCK_SIZE))
+    block_number = chunk->va_block->start / UVM_VA_BLOCK_SIZE;
+    for (i = 0; i < batch->ariadne_protected_count; ++i) {
+        if (batch->ariadne_protected_blocks[i] == block_number)
             return true;
     }
     return false;
@@ -1562,32 +1574,40 @@ static uvm_gpu_root_chunk_t *pick_root_chunk_to_evict(uvm_pmm_gpu_t *pmm)
             UVM_ASSERT(chunk->is_zero);
     }
 
-    // Preserve upstream list priority and retain a fallback for allocation
-    // forward progress when every resident block belongs to the fault batch.
-    if (!chunk) {
-        uvm_pmm_alloc_list_t list;
-        uvm_gpu_chunk_t *fallback = NULL;
-        uvm_gpu_chunk_t *candidate;
-        bool enabled = uvm_perf_ariadne_enabled() && uvm_ariadne_eviction_enable;
+    if (uvm_pmm_gpu_ariadne_supported(pmm)) {
+        NvU64 min_key = 0;
 
-        for (list = 0; list < UVM_PMM_ALLOC_LIST_COUNT && !chunk; ++list) {
-            NvU64 min_key = ~0ULL;
-            list_for_each_entry(candidate, &pmm->root_chunks.alloc_list[list], list) {
-                NvU64 key = candidate->ariadne_key;
-                if (!fallback)
-                    fallback = candidate;
-                if (enabled && ariadne_chunk_in_batch(pmm, candidate))
+        if (!chunk)
+            chunk = list_first_chunk(&pmm->root_chunks.alloc_list[UVM_PMM_ALLOC_LIST_UNUSED]);
+        if (chunk && (!chunk->va_block || ariadne_chunk_in_batch(pmm, chunk)))
+            chunk = NULL;
+
+        if (!chunk) {
+            uvm_gpu_chunk_t *candidate;
+
+            uvm_pmm_to_gpu(pmm)->ariadne_pressure = UVM_ARIADNE_PRESSURE_EVICT;
+            list_for_each_entry(candidate, &pmm->root_chunks.alloc_list[UVM_PMM_ALLOC_LIST_USED], list) {
+                if (!candidate->va_block ||
+                    (pmm->ariadne.batch_time && candidate->ariadne_access_time == pmm->ariadne.batch_time) ||
+                    ariadne_chunk_in_batch(pmm, candidate))
                     continue;
-                if (!chunk || (enabled && list == UVM_PMM_ALLOC_LIST_USED && key < min_key)) {
+
+                if (!uvm_ariadne_eviction_enable) {
                     chunk = candidate;
-                    min_key = key;
-                }
-                if (!enabled || list != UVM_PMM_ALLOC_LIST_USED)
                     break;
+                }
+                if (!min_key || candidate->ariadne_key < min_key) {
+                    chunk = candidate;
+                    min_key = candidate->ariadne_key;
+                }
             }
         }
-        if (!chunk)
-            chunk = fallback;
+    }
+    else if (!chunk) {
+        uvm_pmm_alloc_list_t list;
+
+        for (list = 0; list < UVM_PMM_ALLOC_LIST_COUNT && !chunk; ++list)
+            chunk = list_first_chunk(&pmm->root_chunks.alloc_list[list]);
     }
 
     if (chunk)
@@ -1673,26 +1693,20 @@ static void ariadne_pre_evict(uvm_pmm_gpu_t *pmm)
     uvm_gpu_chunk_t *candidate, *chunk = NULL;
     uvm_gpu_root_chunk_t *root_chunk;
     NV_STATUS status;
-    NvU64 min_key = ~0ULL;
-    bool have_free;
-
+    NvU64 min_key = 0;
     uvm_mutex_lock(&pmm->lock);
     uvm_spin_lock(&pmm->list_lock);
-    have_free = !list_empty(find_free_list(pmm, UVM_PMM_GPU_MEMORY_TYPE_USER,
-                                          UVM_CHUNK_SIZE_MAX, UVM_PMM_LIST_NO_ZERO)) ||
-                !list_empty(find_free_list(pmm, UVM_PMM_GPU_MEMORY_TYPE_USER,
-                                          UVM_CHUNK_SIZE_MAX, UVM_PMM_LIST_ZERO));
-    if (pmm->ariadne.stopping || !pmm->ariadne.batch || have_free ||
-        nv_ktime_get_raw_ns() >= pmm->ariadne.pressure_until_ns)
+    if (pmm->ariadne.stopping || !pmm->ariadne.batch)
         goto unlock;
 
     // Only whole, managed, allocated roots are speculative candidates. Split
     // roots may back several blocks, and are left to the stock retry path.
     list_for_each_entry(candidate, &pmm->root_chunks.alloc_list[UVM_PMM_ALLOC_LIST_USED], list) {
         if (candidate->state != UVM_PMM_GPU_CHUNK_STATE_ALLOCATED || !candidate->va_block ||
-            uvm_va_block_is_hmm(candidate->va_block) || ariadne_chunk_in_batch(pmm, candidate))
+            uvm_va_block_is_hmm(candidate->va_block) ||
+            candidate->ariadne_access_time == pmm->ariadne.batch_time || ariadne_chunk_in_batch(pmm, candidate))
             continue;
-        if (!chunk || (uvm_ariadne_eviction_enable && candidate->ariadne_key < min_key)) {
+        if (!min_key || candidate->ariadne_key < min_key) {
             chunk = candidate;
             min_key = candidate->ariadne_key;
         }
@@ -1700,6 +1714,7 @@ static void ariadne_pre_evict(uvm_pmm_gpu_t *pmm)
     if (!chunk)
         goto unlock;
 
+    uvm_pmm_to_gpu(pmm)->ariadne_pressure = UVM_ARIADNE_PRESSURE_EVICT;
     chunk_start_eviction(pmm, chunk);
     root_chunk = root_chunk_from_chunk(pmm, chunk);
     uvm_spin_unlock(&pmm->list_lock);
@@ -1736,6 +1751,27 @@ bool uvm_pmm_gpu_ariadne_supported(uvm_pmm_gpu_t *pmm)
            !g_uvm_global.conf_computing_enabled && !g_uvm_global.cdmm_enabled;
 }
 
+bool uvm_pmm_gpu_ariadne_batch_enter(uvm_pmm_gpu_t *pmm)
+{
+    bool wait_for_unpin;
+
+    if (!uvm_pmm_gpu_ariadne_supported(pmm))
+        return false;
+
+    // Called before taking any mmap or VA-space lock needed by unpin work.
+    uvm_spin_lock(&pmm->list_lock);
+    UVM_ASSERT(!pmm->ariadne.servicing_faults);
+    pmm->ariadne.servicing_faults = true;
+    wait_for_unpin = pmm->ariadne.unpin_in_progress;
+    uvm_perf_ariadne_start_unpin_locked(uvm_pmm_to_gpu(pmm));
+    uvm_spin_unlock(&pmm->list_lock);
+
+    if (wait_for_unpin)
+        wait_for_completion(&pmm->ariadne.unpin_done);
+
+    return true;
+}
+
 void uvm_pmm_gpu_ariadne_batch_begin(uvm_pmm_gpu_t *pmm,
                                     const uvm_fault_service_batch_context_t *batch)
 {
@@ -1747,25 +1783,93 @@ void uvm_pmm_gpu_ariadne_batch_begin(uvm_pmm_gpu_t *pmm,
     uvm_spin_lock(&pmm->list_lock);
     UVM_ASSERT(!pmm->ariadne.batch);
     if (!pmm->ariadne.stopping) {
-        // Ownership accounting includes split, temporarily pinned, and
-        // evicting USER roots without traversing incomplete allocation lists.
-        uvm_perf_ariadne_capacity_locked(gpu, pmm->ariadne.managed_bytes);
+        if (pmm->ariadne.last_aged_service != batch->ariadne_service_start) {
+            uvm_perf_ariadne_age_locked(gpu, batch->ariadne_service_start);
+            pmm->ariadne.last_aged_service = batch->ariadne_service_start;
+        }
         pmm->ariadne.batch = batch;
-        if (uvm_perf_fhp && !gpu->parent->ats_supported &&
-            nv_ktime_get_raw_ns() < pmm->ariadne.pressure_until_ns)
-            schedule_work(&pmm->ariadne.work);
+        pmm->ariadne.batch_time = batch->ariadne_batch_time;
     }
     uvm_spin_unlock(&pmm->list_lock);
 }
 
+bool uvm_pmm_gpu_ariadne_pre_evict(uvm_pmm_gpu_t *pmm)
+{
+    uvm_gpu_chunk_t *chunk;
+    uvm_pmm_list_zero_t zero_type;
+    NvU32 pmm_free = 0;
+    NvU64 pma_free;
+    bool scheduled = false;
+    bool pipeline_enabled = uvm_perf_fhp && !uvm_pmm_to_gpu(pmm)->parent->ats_supported;
+
+    if (!uvm_pmm_gpu_ariadne_supported(pmm) || !pmm->pma_stats)
+        return false;
+
+    pma_free = READ_ONCE(pmm->pma_stats->numFreePages2m) + READ_ONCE(pmm->pma_stats->numFreePages2mProtected);
+
+    uvm_spin_lock(&pmm->list_lock);
+    if (!pmm->ariadne.stopping && pmm->ariadne.batch) {
+        if (pipeline_enabled) {
+            for (zero_type = 0; zero_type < UVM_PMM_LIST_ZERO_COUNT; ++zero_type) {
+                struct list_head *free_list = find_free_list(pmm,
+                                                              UVM_PMM_GPU_MEMORY_TYPE_USER,
+                                                              UVM_CHUNK_SIZE_MAX,
+                                                              zero_type);
+
+                list_for_each_entry(chunk, free_list, list)
+                    ++pmm_free;
+            }
+        }
+
+        if (uvm_ariadne_should_pre_evict(&pmm->ariadne.free_roots, pma_free, pmm_free, pipeline_enabled))
+            scheduled = schedule_work(&pmm->ariadne.work);
+    }
+    uvm_spin_unlock(&pmm->list_lock);
+
+    return scheduled;
+}
+
+void uvm_pmm_gpu_ariadne_wait_pre_evict(uvm_pmm_gpu_t *pmm)
+{
+    flush_work(&pmm->ariadne.work);
+}
+
 void uvm_pmm_gpu_ariadne_batch_end(uvm_pmm_gpu_t *pmm)
 {
-    // Withdraw the cache before draining. A queued worker then stops without
-    // inspecting it; an already-selected eviction owns its retained block.
+    // Withdraw the cache before draining. An already-selected eviction
+    // owns its retained block.
     uvm_spin_lock(&pmm->list_lock);
     pmm->ariadne.batch = NULL;
     uvm_spin_unlock(&pmm->list_lock);
     flush_work(&pmm->ariadne.work);
+}
+
+void uvm_pmm_gpu_ariadne_batch_finish(uvm_pmm_gpu_t *pmm)
+{
+    uvm_spin_lock(&pmm->list_lock);
+    pmm->ariadne.servicing_faults = false;
+    uvm_spin_unlock(&pmm->list_lock);
+}
+
+bool uvm_pmm_gpu_ariadne_batch_commit(uvm_pmm_gpu_t *pmm)
+{
+    uvm_gpu_t *gpu = uvm_pmm_to_gpu(pmm);
+    uvm_gpu_chunk_t *chunk;
+    NvU32 used_roots = 0;
+    bool selected = false;
+
+    if (!uvm_pmm_gpu_ariadne_supported(pmm))
+        return false;
+
+    uvm_spin_lock(&pmm->list_lock);
+    if (!pmm->ariadne.stopping) {
+        list_for_each_entry(chunk, &pmm->root_chunks.alloc_list[UVM_PMM_ALLOC_LIST_USED], list)
+            ++used_roots;
+        gpu->ariadne_used_root_count = used_roots;
+        selected = uvm_perf_ariadne_select_blocks_locked(gpu);
+    }
+    uvm_spin_unlock(&pmm->list_lock);
+    return selected;
 }
 
 static NV_STATUS pick_and_evict_root_chunk_retry(uvm_pmm_gpu_t *pmm,
@@ -2090,6 +2194,7 @@ static void init_root_chunk(uvm_pmm_gpu_t *pmm,
     chunk->state = initial_state;
     chunk->is_zero = is_zero;
     chunk->ariadne_key = 0;
+    chunk->ariadne_access_time = 0;
     if (type == UVM_PMM_GPU_MEMORY_TYPE_USER)
         pmm->ariadne.managed_bytes += UVM_CHUNK_SIZE_MAX;
 
@@ -2457,6 +2562,7 @@ static void chunk_free_locked(uvm_pmm_gpu_t *pmm, uvm_gpu_chunk_t *chunk)
     // when a physical chunk is returned to a free list and later reused.
     if (chunk == &root_chunk->chunk)
         root_chunk->chunk.ariadne_key = 0;
+        root_chunk->chunk.ariadne_access_time = 0;
 
     UVM_ASSERT(chunk->state == UVM_PMM_GPU_CHUNK_STATE_ALLOCATED ||
                chunk->state == UVM_PMM_GPU_CHUNK_STATE_TEMP_PINNED);
@@ -3225,12 +3331,26 @@ NV_STATUS uvm_pmm_gpu_init(uvm_pmm_gpu_t *pmm)
     uvm_spin_lock_init(&pmm->list_lock, UVM_LOCK_ORDER_LEAF);
     INIT_WORK(&pmm->ariadne.work, ariadne_pre_evict_entry);
     pmm->ariadne.batch = NULL;
-    pmm->ariadne.pressure_until_ns = 0;
+    pmm->ariadne.batch_time = 0;
+    pmm->ariadne.last_aged_service = 0;
+    memset(&pmm->ariadne.free_roots, 0, sizeof(pmm->ariadne.free_roots));
+    gpu->ariadne_pressure = UVM_ARIADNE_PRESSURE_IDLE;
     pmm->ariadne.pre_evictions = 0;
     pmm->ariadne.managed_bytes = 0;
     pmm->ariadne.stopping = false;
+    pmm->ariadne.servicing_faults = false;
+    pmm->ariadne.unpin_started = false;
+    pmm->ariadne.unpin_in_progress = false;
+    init_completion(&pmm->ariadne.unpin_done);
     INIT_LIST_HEAD(&gpu->ariadne_active_blocks);
+    INIT_LIST_HEAD(&gpu->ariadne_pin_candidates);
+    INIT_LIST_HEAD(&gpu->ariadne_selected_blocks);
+    INIT_DELAYED_WORK(&gpu->ariadne_unpin_work, uvm_perf_ariadne_unpin_work);
+    gpu->ariadne_unpin_count_snapshot = 0;
     memset(&gpu->ariadne_working_set, 0, sizeof(gpu->ariadne_working_set));
+    gpu->ariadne_active_count = 0;
+    gpu->ariadne_pinned_count = 0;
+    gpu->ariadne_used_root_count = gpu->mem_info.max_allocatable_address / UVM_CHUNK_SIZE_MAX;
     gpu->ariadne_pin_events = 0;
     gpu->ariadne_unpin_events = 0;
 
@@ -3346,9 +3466,13 @@ void uvm_pmm_gpu_deinit(uvm_pmm_gpu_t *pmm)
     pmm->ariadne.batch = NULL;
     uvm_spin_unlock(&pmm->list_lock);
     cancel_work_sync(&pmm->ariadne.work);
+    cancel_delayed_work_sync(&gpu->ariadne_unpin_work);
     UVM_ASSERT(list_empty(&gpu->ariadne_active_blocks));
+    UVM_ASSERT(list_empty(&gpu->ariadne_pin_candidates));
+    UVM_ASSERT(list_empty(&gpu->ariadne_selected_blocks));
     UVM_ASSERT(gpu->ariadne_working_set.active_bytes == 0);
-    UVM_ASSERT(gpu->ariadne_working_set.pinned_bytes == 0);
+    UVM_ASSERT(gpu->ariadne_active_count == 0);
+    UVM_ASSERT(gpu->ariadne_pinned_count == 0);
 
     nv_kthread_q_flush(&gpu->parent->lazy_free_q);
     UVM_ASSERT(list_empty(&pmm->root_chunks.va_block_lazy_free));

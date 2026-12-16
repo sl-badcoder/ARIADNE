@@ -27,7 +27,6 @@
 #include "uvm_perf_events.h"
 #include "uvm_perf_module.h"
 #include "uvm_perf_thrashing.h"
-#include "uvm_perf_ariadne.h"
 #include "uvm_perf_utils.h"
 #include "uvm_va_block.h"
 #include "uvm_va_range.h"
@@ -75,8 +74,6 @@ typedef struct
     };
 
     // The initial CPU pin was selected by ARIADNE.
-    bool                                 ariadne_pin;
-    uvm_gpu_id_t                         ariadne_gpu_id;
 
     // Processors accessing this page
     uvm_processor_mask_t                  processors;
@@ -170,7 +167,6 @@ typedef struct
 
         // Separate deadline queue for ARIADNE's fixed-duration pins. The worker
         // services the earlier head, independent of the native pin timeout.
-        struct list_head                ariadne_list;
 
         uvm_spinlock_t                          lock;
 
@@ -939,18 +935,9 @@ static pinned_page_t *find_pinned_page(block_thrashing_info_t *block_thrashing, 
     return NULL;
 }
 
-// Both lists use the native descriptor lifetime and are protected by the
-// same spinlock. A new earlier head must also advance the pending timer.
 static pinned_page_t *first_pinned_page(va_space_thrashing_info_t *info)
 {
-    pinned_page_t *native = list_first_entry_or_null(&info->pinned_pages.list, pinned_page_t, va_space_list_entry);
-    pinned_page_t *ariadne = list_first_entry_or_null(&info->pinned_pages.ariadne_list,
-                                                      pinned_page_t,
-                                                      va_space_list_entry);
-
-    if (!native || (ariadne && ariadne->deadline < native->deadline))
-        return ariadne;
-    return native;
+    return list_first_entry_or_null(&info->pinned_pages.list, pinned_page_t, va_space_list_entry);
 }
 
 static unsigned long pin_delay_jiffies(NvU64 deadline, NvU64 now)
@@ -958,27 +945,6 @@ static unsigned long pin_delay_jiffies(NvU64 deadline, NvU64 now)
     NvU64 delay_us = deadline > now ? (deadline - now) / 1000 : 0;
 
     return usecs_to_jiffies(min_t(NvU64, delay_us, UINT_MAX));
-}
-
-// Retries can have earlier deadlines than freshly admitted pins. Keep the
-// ARIADNE queue sorted so one failed unmap cannot hide behind a long pin.
-static void ariadne_enqueue_pin(va_space_thrashing_info_t *info, pinned_page_t *pin)
-{
-    pinned_page_t *entry;
-
-    uvm_assert_spinlock_locked(&info->pinned_pages.lock);
-    entry = list_last_entry_or_null(&info->pinned_pages.ariadne_list, pinned_page_t, va_space_list_entry);
-    if (!entry || entry->deadline <= pin->deadline) {
-        list_add_tail(&pin->va_space_list_entry, &info->pinned_pages.ariadne_list);
-        return;
-    }
-    list_for_each_entry(entry, &info->pinned_pages.ariadne_list, va_space_list_entry) {
-        if (pin->deadline < entry->deadline) {
-            list_add_tail(&pin->va_space_list_entry, &entry->va_space_list_entry);
-            return;
-        }
-    }
-    list_add_tail(&pin->va_space_list_entry, &info->pinned_pages.ariadne_list);
 }
 
 // Pin a page on the specified processor. All thrashing processors will be
@@ -1000,19 +966,12 @@ static NV_STATUS thrashing_pin_page(va_space_thrashing_info_t *va_space_thrashin
                                     uvm_page_index_t page_index,
                                     NvU64 time_stamp,
                                     uvm_processor_id_t residency,
-                                    uvm_processor_id_t requester,
-                                    NvU64 ariadne_deadline)
+                                    uvm_processor_id_t requester)
 {
     uvm_processor_mask_t *current_residency = &va_block_context->scratch_processor_mask;
 
     uvm_assert_mutex_locked(&va_block->lock);
     UVM_ASSERT(!uvm_processor_mask_test(&page_thrashing->throttled_processors, requester));
-
-    // Native mitigation takes ownership with its own descriptor, deadline,
-    // and history. A dequeued old descriptor remains owned by the worker,
-    // which will see its block-list entry removed and safely discard it.
-    if (page_thrashing->ariadne_pin && !ariadne_deadline)
-        thrashing_unpin_page(va_space_thrashing, va_block, block_thrashing, page_thrashing, page_index);
 
     uvm_va_block_page_resident_processors(va_block, page_index, current_residency);
 
@@ -1025,21 +984,16 @@ static NV_STATUS thrashing_pin_page(va_space_thrashing_info_t *va_space_thrashin
     if (!page_thrashing->pinned) {
         if (va_space_thrashing->params.pin_ns > 0) {
             pinned_page_t *pinned_page = nv_kmem_cache_zalloc(g_pinned_page_cache, NV_UVM_GFP_FLAGS);
-            struct list_head *queue = ariadne_deadline ? &va_space_thrashing->pinned_pages.ariadne_list :
-                                                        &va_space_thrashing->pinned_pages.list;
 
             if (!pinned_page)
                 return NV_ERR_NO_MEMORY;
 
             pinned_page->va_block = va_block;
             pinned_page->page_index = page_index;
-            pinned_page->deadline = ariadne_deadline ? ariadne_deadline : time_stamp + va_space_thrashing->params.pin_ns;
+            pinned_page->deadline = time_stamp + va_space_thrashing->params.pin_ns;
 
             uvm_spin_lock(&va_space_thrashing->pinned_pages.lock);
-            if (ariadne_deadline)
-                ariadne_enqueue_pin(va_space_thrashing, pinned_page);
-            else
-                list_add_tail(&pinned_page->va_space_list_entry, queue);
+            list_add_tail(&pinned_page->va_space_list_entry, &va_space_thrashing->pinned_pages.list);
             list_add_tail(&pinned_page->va_block_list_entry, &block_thrashing->pinned_pages.list);
 
             if (first_pinned_page(va_space_thrashing) == pinned_page &&
@@ -1051,38 +1005,12 @@ static NV_STATUS thrashing_pin_page(va_space_thrashing_info_t *va_space_thrashin
             uvm_spin_unlock(&va_space_thrashing->pinned_pages.lock);
         }
 
-        if (ariadne_deadline) {
-            // The native pin, prefetch exclusion, and teardown paths share
-            // these invariants. Install them only after descriptor allocation.
-            UVM_ASSERT(!uvm_page_mask_test(&block_thrashing->thrashing_pages, page_index));
-            page_thrashing->num_thrashing_events = va_space_thrashing->params.threshold;
-            page_thrashing->has_migration_events = true;
-            page_thrashing->has_revocation_events = false;
-            page_thrashing->ariadne_pin = true;
-            page_thrashing->ariadne_gpu_id = requester;
-            uvm_perf_ariadne_pin(uvm_gpu_get(requester), va_block, page_index, ariadne_deadline);
-            page_thrashing_set_time_stamp(page_thrashing, time_stamp);
-            block_thrashing->last_thrashing_time_stamp = time_stamp;
-            uvm_processor_mask_zero(&page_thrashing->processors);
-            uvm_processor_mask_set(&page_thrashing->processors, UVM_ID_CPU);
-            uvm_processor_mask_set(&page_thrashing->processors, requester);
-            uvm_page_mask_set(&block_thrashing->thrashing_pages, page_index);
-            ++block_thrashing->num_thrashing_pages;
-        }
-
         page_thrashing->throttling_count = 0;
         page_thrashing->pinned = true;
-        // Native pin history prevents later epoch resets. ARIADNE's
-        // temporary pin only blocks a reset while the page remains pinned.
-        if (!ariadne_deadline)
-            UVM_PERF_SATURATING_INC(block_thrashing->pinned_pages.count);
+        UVM_PERF_SATURATING_INC(block_thrashing->pinned_pages.count);
         uvm_page_mask_set(&block_thrashing->pinned_pages.mask, page_index);
     }
 
-    if (!UVM_ID_IS_CPU(residency) && page_thrashing->ariadne_pin) {
-        uvm_perf_ariadne_unpin(va_block, page_thrashing->ariadne_gpu_id, page_index);
-        page_thrashing->ariadne_pin = false;
-    }
     page_thrashing->pinned_residency_id = residency;
 
     UVM_ASSERT(thrashing_state_checks(va_block, block_thrashing, page_thrashing, page_index));
@@ -1137,11 +1065,8 @@ static void thrashing_unpin_page(va_space_thrashing_info_t *va_space_thrashing,
             kmem_cache_free(g_pinned_page_cache, pinned_page);
     }
 
-    if (page_thrashing->ariadne_pin)
-        uvm_perf_ariadne_unpin(va_block, page_thrashing->ariadne_gpu_id, page_index);
     page_thrashing->pinned_residency_id = UVM_ID_INVALID;
     page_thrashing->pinned = false;
-    page_thrashing->ariadne_pin = false;
     uvm_page_mask_clear(&block_thrashing->pinned_pages.mask, page_index);
 
     UVM_ASSERT(thrashing_state_checks(va_block, block_thrashing, page_thrashing, page_index));
@@ -1893,8 +1818,7 @@ done:
                                               page_index,
                                               time_stamp,
                                               hint.pin.residency,
-                                              requester,
-                                              0);
+                                              requester);
 
         // If there was some problem pinning the page (i.e. OOM), demote to
         // throttling)
@@ -1929,149 +1853,6 @@ done:
     }
 
     return hint;
-}
-
-static bool ariadne_can_pin_cpu(uvm_va_block_t *block,
-                               uvm_page_index_t page,
-                               uvm_gpu_t *gpu,
-                               uvm_fault_access_type_t access_type)
-{
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(block);
-    const uvm_va_policy_t *policy;
-    uvm_gpu_va_space_t *gpu_va_space;
-
-    if (uvm_va_block_is_hmm(block) || g_uvm_global.conf_computing_enabled || g_uvm_global.cdmm_enabled ||
-        gpu->parent->is_integrated_gpu || access_type == UVM_FAULT_ACCESS_TYPE_PREFETCH ||
-        uvm_processor_mask_get_gpu_count(&va_space->registered_gpus) != 1)
-        return false;
-
-    gpu_va_space = uvm_gpu_va_space_get(va_space, gpu);
-    if (!gpu_va_space || gpu_va_space->ats.enabled)
-        return false;
-
-    policy = &block->managed_range->policy;
-    if (UVM_ID_IS_VALID(policy->preferred_location) || !uvm_processor_mask_empty(&policy->accessed_by) ||
-        policy->read_duplication != UVM_READ_DUPLICATION_UNSET ||
-        uvm_page_mask_test(&block->read_duplicated_pages, page))
-        return false;
-
-    if (access_type >= UVM_FAULT_ACCESS_TYPE_ATOMIC_WEAK &&
-        !uvm_processor_mask_test(&va_space->has_native_atomics[UVM_ID_CPU_VALUE], gpu->id))
-        return false;
-
-    return uvm_processor_mask_test(&va_space->accessible_from[UVM_ID_CPU_VALUE], gpu->id) &&
-           uvm_va_block_cpu_is_page_resident_on(block, NUMA_NO_NODE, page);
-}
-
-NV_STATUS uvm_perf_thrashing_ariadne_hint(uvm_va_block_t *va_block,
-                                          uvm_va_block_context_t *va_block_context,
-                                          NvU64 address,
-                                          uvm_gpu_t *gpu,
-                                          uvm_fault_access_type_t access_type,
-                                          uvm_perf_thrashing_hint_t *out_hint)
-{
-    uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
-    va_space_thrashing_info_t *info = va_space_thrashing_info_get(va_space);
-    block_thrashing_info_t *block;
-    page_thrashing_info_t *page;
-    uvm_page_index_t index = uvm_va_block_cpu_page_index(va_block, address);
-    NV_STATUS status;
-    NvU64 now, deadline;
-
-    // A native pin timeout of zero requests indefinite native pins.
-    // ARIADNE relies on timed descriptors and respects that choice.
-    if (!uvm_perf_ariadne_enabled() || !info->params.enable || !info->params.pin_ns ||
-        info->pinned_pages.in_va_space_teardown)
-        goto native;
-
-    block = thrashing_info_get(va_block);
-    page = block && block->pages ? &block->pages[index] : NULL;
-
-    if (page && page->ariadne_pin) {
-        if (!ariadne_can_pin_cpu(va_block, index, gpu, access_type)) {
-            // E.g. a later system atomic on PCIe. Release the synthetic
-            // history before native residency selection services that fault.
-            status = uvm_perf_thrashing_unmap_remote_pinned_pages_all(va_block,
-                                                                      va_block_context,
-                                                                      uvm_va_block_region_for_page(index));
-            if (status != NV_OK)
-                return status;
-            thrashing_reset_page(info, va_block, block, index);
-            goto native;
-        }
-        if (page->has_revocation_events || !uvm_processor_mask_empty(&page->throttled_processors))
-            goto native;
-        goto pinned;
-    }
-
-    // Leave genuine per-page throttling and pinning to the native state machine.
-    if (page && uvm_page_mask_test(&block->thrashing_pages, index))
-        goto native;
-
-    now = NV_GETTIME();
-    deadline = uvm_perf_ariadne_pin_deadline(gpu, va_block, index, now);
-    if (!deadline || !ariadne_can_pin_cpu(va_block, index, gpu, access_type))
-        goto native;
-
-    block = thrashing_info_get_create(va_block);
-    if (!block || !thrashing_alloc_pages(va_block, block))
-        goto native;
-    page = &block->pages[index];
-    status = thrashing_pin_page(info, va_block, va_block_context, block, page, index, now, UVM_ID_CPU, gpu->id, deadline);
-    if (status != NV_OK)
-        goto native;
-    PROCESSOR_THRASHING_STATS_INC(gpu->id, num_pin_remote);
-
-pinned:
-    out_hint->type = UVM_PERF_THRASHING_HINT_TYPE_PIN;
-    out_hint->pin.residency = UVM_ID_CPU;
-    uvm_processor_mask_copy(&out_hint->pin.processors, &page->processors);
-    return NV_OK;
-
-native:
-    *out_hint = uvm_perf_thrashing_get_hint(va_block, va_block_context, address, gpu->id);
-    return NV_OK;
-}
-
-NV_STATUS uvm_perf_thrashing_ariadne_prepare_split(uvm_va_block_t *va_block,
-                                           uvm_va_block_context_t *va_block_context)
-{
-    block_thrashing_info_t *block = thrashing_info_get(va_block);
-    uvm_page_index_t index;
-
-    uvm_assert_mutex_locked(&va_block->lock);
-    if (!block || !block->pages)
-        return NV_OK;
-
-    for_each_va_block_page_in_region(index, uvm_va_block_region(0, uvm_va_block_num_cpu_pages(va_block))) {
-        NV_STATUS status;
-        if (!block->pages[index].ariadne_pin)
-            continue;
-        status = uvm_perf_thrashing_unmap_remote_pinned_pages_all(va_block,
-                                                                  va_block_context,
-                                                                  uvm_va_block_region_for_page(index));
-        if (status != NV_OK)
-            return status;
-        // Retain descriptors and accounting until BLOCK_SHRINK commits. On a
-        // failed split, faults can reinstall mappings using the same pins.
-    }
-    return NV_OK;
-}
-
-void uvm_perf_thrashing_ariadne_remove_gpu(uvm_va_block_t *va_block, uvm_gpu_id_t gpu_id)
-{
-    va_space_thrashing_info_t *info = va_space_thrashing_info_get(uvm_va_block_get_va_space(va_block));
-    block_thrashing_info_t *block = thrashing_info_get(va_block);
-    uvm_page_index_t index;
-
-    uvm_assert_mutex_locked(&va_block->lock);
-    UVM_ASSERT(!uvm_processor_mask_test(&va_block->mapped, gpu_id));
-    if (!block || !block->pages)
-        return;
-    for_each_va_block_page_in_region(index, uvm_va_block_region(0, uvm_va_block_num_cpu_pages(va_block))) {
-        if (block->pages[index].ariadne_pin && uvm_id_equal(block->pages[index].ariadne_gpu_id, gpu_id))
-            thrashing_reset_page(info, va_block, block, index);
-    }
 }
 
 uvm_processor_mask_t *uvm_perf_thrashing_get_thrashing_processors(uvm_va_block_t *va_block, NvU64 address)
@@ -2132,7 +1913,6 @@ static void thrashing_unpin_pages(struct work_struct *work)
     while (1) {
         pinned_page_t *pinned_page;
         uvm_va_block_t *va_block;
-        bool requeued = false;
 
         uvm_spin_lock(&va_space_thrashing->pinned_pages.lock);
         pinned_page = first_pinned_page(va_space_thrashing);
@@ -2176,39 +1956,20 @@ static void thrashing_unpin_pages(struct work_struct *work)
         if (!list_empty(&pinned_page->va_block_list_entry)) {
             uvm_page_index_t page_index = pinned_page->page_index;
             block_thrashing_info_t *block_thrashing = thrashing_info_get(va_block);
-            NV_STATUS status;
 
             UVM_ASSERT(block_thrashing);
             UVM_ASSERT(uvm_page_mask_test(&block_thrashing->pinned_pages.mask, page_index));
 
             uvm_va_block_context_init(va_block_context, NULL);
-
-            status = uvm_perf_thrashing_unmap_remote_pinned_pages_all(va_block,
-                                                                      va_block_context,
-                                                                      uvm_va_block_region_for_page(page_index));
-            if (status != NV_OK && block_thrashing->pages[page_index].ariadne_pin) {
-                // A partially unmapped remote page must remain tracked. Give
-                // other due pages and VA space teardown a chance before retry.
-                NvU64 now = NV_GETTIME();
-                uvm_spin_lock(&va_space_thrashing->pinned_pages.lock);
-                pinned_page->deadline = now + 10000000ULL;
-                ariadne_enqueue_pin(va_space_thrashing, pinned_page);
-                mod_delayed_work(system_wq,
-                                 &va_space_thrashing->pinned_pages.dwork,
-                                 pin_delay_jiffies(first_pinned_page(va_space_thrashing)->deadline, now));
-                uvm_spin_unlock(&va_space_thrashing->pinned_pages.lock);
-                requeued = true;
-            }
-            else {
-                thrashing_reset_page(va_space_thrashing, va_block, block_thrashing, page_index);
-            }
+            uvm_perf_thrashing_unmap_remote_pinned_pages_all(va_block,
+                                                             va_block_context,
+                                                             uvm_va_block_region_for_page(page_index));
+            thrashing_reset_page(va_space_thrashing, va_block, block_thrashing, page_index);
         }
 
         uvm_mutex_unlock(&va_block->lock);
         if (uvm_va_block_is_hmm(va_block))
             uvm_hmm_migrate_finish(va_block);
-        if (requeued)
-            break;
         kmem_cache_free(g_pinned_page_cache, pinned_page);
     }
 
@@ -2236,7 +1997,6 @@ NV_STATUS uvm_perf_thrashing_load(uvm_va_space_t *va_space)
 
     uvm_spin_lock_init(&va_space_thrashing->pinned_pages.lock, UVM_LOCK_ORDER_LEAF);
     INIT_LIST_HEAD(&va_space_thrashing->pinned_pages.list);
-    INIT_LIST_HEAD(&va_space_thrashing->pinned_pages.ariadne_list);
     INIT_DELAYED_WORK(&va_space_thrashing->pinned_pages.dwork, thrashing_unpin_pages_entry);
 
     return NV_OK;
@@ -2272,7 +2032,6 @@ void uvm_perf_thrashing_unload(uvm_va_space_t *va_space)
     // Make sure that there are not pending work items
     if (va_space_thrashing) {
         UVM_ASSERT(list_empty(&va_space_thrashing->pinned_pages.list));
-        UVM_ASSERT(list_empty(&va_space_thrashing->pinned_pages.ariadne_list));
 
         va_space_thrashing_info_destroy(va_space);
     }

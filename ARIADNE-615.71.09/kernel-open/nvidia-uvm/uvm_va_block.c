@@ -1302,6 +1302,8 @@ NV_STATUS uvm_va_block_create(uvm_va_range_managed_t *managed_range,
     block->managed_range = managed_range;
     uvm_tracker_init(&block->tracker);
     block->prefetch_info.last_migration_proc_id = UVM_ID_INVALID;
+    block->ariadne_history.degree_change = 10;
+    atomic64_set(&block->ariadne_last_migration, 0);
 
     nv_kthread_q_item_init(&block->eviction_mappings_q_item, block_add_eviction_mappings_entry, block);
 
@@ -1419,6 +1421,8 @@ uvm_va_block_gpu_state_t *uvm_va_block_gpu_state_get_alloc(uvm_va_block_t *block
     if (!gpu_state)
         return NULL;
     INIT_LIST_HEAD(&gpu_state->ariadne_active_node);
+    INIT_LIST_HEAD(&gpu_state->ariadne_pin_node);
+    gpu_state->ariadne_block = block;
 
     gpu_state->chunks = uvm_kvmalloc_zero(block_num_gpu_chunks(block, gpu) * sizeof(gpu_state->chunks[0]));
     if (!gpu_state->chunks)
@@ -2874,6 +2878,9 @@ static NV_STATUS block_populate_gpu_chunk(uvm_va_block_t *block,
     // already populated we're done, unless the va_block was discarded. And we
     // prefer to do some extra zeroing, if in doubt.
     if (gpu_state->chunks[chunk_index]) {
+        if (!uvm_va_block_is_hmm(block))
+            uvm_pmm_gpu_ariadne_chunk_populated(&gpu->pmm, gpu_state->chunks[chunk_index], false);
+
         // If the block was discarded with its GPU chunk available,
         // the driver might still skip zeroing if either condition meets:
         //   1. It was zeroed by RM and never modified
@@ -2929,6 +2936,9 @@ static NV_STATUS block_populate_gpu_chunk(uvm_va_block_t *block,
         UVM_ASSERT(chunk_index == chunk_region.first);
 
     gpu_state->chunks[chunk_index] = chunk;
+    if (!uvm_va_block_is_hmm(block))
+        uvm_pmm_gpu_ariadne_chunk_populated(&gpu->pmm, chunk, chunk_index == 0);
+    uvm_perf_ariadne_record_allocation(gpu, block);
 
     return NV_OK;
 
@@ -3455,7 +3465,6 @@ static void block_mark_memory_used(uvm_va_block_t *block, uvm_processor_id_t id)
     // If the block is of the max size, mark the root chunk as used in PMM.
     // HMM always allocates PAGE_SIZE GPU chunks so skip HMM va_blocks.
     if (!uvm_va_block_is_hmm(block) && uvm_va_block_size(block) == UVM_CHUNK_SIZE_MAX) {
-        NvU64 key;
         uvm_gpu_chunk_t *chunk = uvm_va_block_gpu_state_get(block, gpu->id)->chunks[0];
 
         // The chunk has to be there if this GPU is resident
@@ -3467,8 +3476,7 @@ static void block_mark_memory_used(uvm_va_block_t *block, uvm_processor_id_t id)
         // Keep PMM's eviction ordering synchronized with ARIADNE's bounded
         // Sharing Degree estimate. The timestamp supplies recency while the
         // policy bias keeps highly shared blocks resident longer.
-        key = (nv_ktime_get_raw_ns() >> 10) + uvm_perf_ariadne_eviction_bias(gpu, block);
-        uvm_pmm_gpu_mark_root_chunk_used_with_key(&gpu->pmm, chunk, key);
+        uvm_pmm_gpu_mark_root_chunk_used_with_key(&gpu->pmm, chunk, uvm_perf_ariadne_eviction_bias(gpu, block));
     }
 }
 
@@ -4766,14 +4774,15 @@ static void block_cleanup_temp_pinned_gpu_chunks(uvm_va_block_t *va_block, uvm_g
     }
 }
 
-NV_STATUS uvm_va_block_make_resident_copy(uvm_va_block_t *va_block,
+static NV_STATUS block_make_resident_populate_or_copy(uvm_va_block_t *va_block,
                                           uvm_va_block_retry_t *va_block_retry,
                                           uvm_va_block_context_t *va_block_context,
                                           uvm_processor_id_t dest_id,
                                           uvm_va_block_region_t region,
                                           const uvm_page_mask_t *page_mask,
                                           const uvm_page_mask_t *prefetch_page_mask,
-                                          uvm_make_resident_cause_t cause)
+                                          uvm_make_resident_cause_t cause,
+                                          bool populate_only)
 {
     NV_STATUS status = NV_OK;
     uvm_processor_mask_t *unmap_processor_mask;
@@ -4850,7 +4859,7 @@ NV_STATUS uvm_va_block_make_resident_copy(uvm_va_block_t *va_block,
 retry_no_p2p:
 
     status = block_populate_pages(va_block, va_block_retry, va_block_context, dest_id, region, page_mask, p2p_mode);
-    if (status != NV_OK)
+    if (status != NV_OK || populate_only)
         goto out;
 
     status = block_copy_resident_pages(va_block,
@@ -4881,6 +4890,26 @@ retry_no_p2p:
 out:
     uvm_processor_mask_cache_free(unmap_processor_mask);
     return status;
+}
+
+NV_STATUS uvm_va_block_make_resident_copy(uvm_va_block_t *va_block,
+                                          uvm_va_block_retry_t *va_block_retry,
+                                          uvm_va_block_context_t *va_block_context,
+                                          uvm_processor_id_t dest_id,
+                                          uvm_va_block_region_t region,
+                                          const uvm_page_mask_t *page_mask,
+                                          const uvm_page_mask_t *prefetch_page_mask,
+                                          uvm_make_resident_cause_t cause)
+{
+    return block_make_resident_populate_or_copy(va_block,
+                                                va_block_retry,
+                                                va_block_context,
+                                                dest_id,
+                                                region,
+                                                page_mask,
+                                                prefetch_page_mask,
+                                                cause,
+                                                false);
 }
 
 static void block_make_resident_clear_evicted(uvm_va_block_t *va_block,
@@ -9086,7 +9115,6 @@ static void block_destroy_gpu_state(uvm_va_block_t *block, uvm_va_block_context_
 
     UVM_ASSERT(!uvm_processor_mask_test(&block->mapped, id));
 
-    uvm_perf_thrashing_ariadne_remove_gpu(block, id);
 
     // No processor should have this GPU mapped at this point
     UVM_ASSERT(block_check_processor_not_mapped(block, block_context, id));
@@ -10713,10 +10741,7 @@ NV_STATUS uvm_va_block_split_locked(uvm_va_block_t *existing_va_block,
 
     UVM_ASSERT(block_check_chunks(existing_va_block));
 
-    // BLOCK_SHRINK discards native thrashing descriptors. Drop synthetic
-    // remote mappings first so both halves can fault and choose placement
-    // again, rather than inheriting an untracked, indefinite zero-copy pin.
-    status = uvm_perf_thrashing_ariadne_prepare_split(existing_va_block, va_block_context);
+    status = uvm_perf_ariadne_prepare_split(existing_va_block, va_block_context);
     if (status != NV_OK)
         return status;
 
@@ -11645,11 +11670,12 @@ static void uvm_va_block_get_prefetch_hint(uvm_va_block_t *va_block,
     }
 }
 
-NV_STATUS uvm_va_block_service_copy(uvm_processor_id_t processor_id,
+static NV_STATUS block_service_copy(uvm_processor_id_t processor_id,
                                     uvm_processor_id_t new_residency,
                                     uvm_va_block_t *va_block,
                                     uvm_va_block_retry_t *block_retry,
-                                    uvm_service_block_context_t *service_context)
+                                    uvm_service_block_context_t *service_context,
+                                    bool prepared)
 {
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
     uvm_processor_mask_t *all_involved_processors =
@@ -11710,14 +11736,31 @@ NV_STATUS uvm_va_block_service_copy(uvm_processor_id_t processor_id,
         if (service_context->read_duplicate_count == 0)
             uvm_page_mask_copy(caller_page_mask, new_residency_mask);
 
-        status = uvm_va_block_make_resident_copy(va_block,
-                                                 block_retry,
-                                                 service_context->block_context,
-                                                 new_residency,
-                                                 service_context->region,
-                                                 caller_page_mask,
-                                                 &service_context->prefetch_hint.prefetch_pages_mask,
-                                                 cause);
+        if (prepared) {
+            status = block_copy_resident_pages(va_block,
+                                               service_context->block_context,
+                                               new_residency,
+                                               service_context->region,
+                                               caller_page_mask,
+                                               &service_context->prefetch_hint.prefetch_pages_mask,
+                                               UVM_VA_BLOCK_TRANSFER_MODE_MOVE,
+                                               UVM_VA_BLOCK_P2P_ENABLED);
+            if (status != NV_OK && status != NV_ERR_BUSY_RETRY && UVM_ID_IS_GPU(new_residency))
+                block_cleanup_temp_pinned_gpu_chunks(va_block, new_residency);
+        }
+        else {
+            status = NV_OK;
+        }
+        if (!prepared || status == NV_ERR_BUSY_RETRY) {
+            status = uvm_va_block_make_resident_copy(va_block,
+                                                     block_retry,
+                                                     service_context->block_context,
+                                                     new_residency,
+                                                     service_context->region,
+                                                     caller_page_mask,
+                                                     &service_context->prefetch_hint.prefetch_pages_mask,
+                                                     cause);
+        }
         if (status != NV_OK)
             return status;
     }
@@ -11789,6 +11832,15 @@ NV_STATUS uvm_va_block_service_copy(uvm_processor_id_t processor_id,
     }
 
     return NV_OK;
+}
+
+NV_STATUS uvm_va_block_service_copy(uvm_processor_id_t processor_id,
+                                    uvm_processor_id_t new_residency,
+                                    uvm_va_block_t *va_block,
+                                    uvm_va_block_retry_t *block_retry,
+                                    uvm_service_block_context_t *service_context)
+{
+    return block_service_copy(processor_id, new_residency, va_block, block_retry, service_context, false);
 }
 
 static NV_STATUS block_service_finish_revoke_prot(uvm_va_block_t *va_block,
@@ -12129,6 +12181,44 @@ NV_STATUS uvm_va_block_service_finish(uvm_processor_id_t processor_id,
     return NV_OK;
 }
 
+// ARIADNE prepares ordinary migration pages before submitting any copy or
+// final mappings. Read-duplicate pages are handled during the copy phase.
+static NV_STATUS block_service_ariadne_populate(uvm_va_block_t *block,
+                                                uvm_va_block_retry_t *retry,
+                                                uvm_service_block_context_t *service)
+{
+    uvm_processor_id_t dest;
+    uvm_page_mask_t *pages = &service->block_context->caller_page_mask;
+
+    for_each_id_in_mask(dest, &service->resident_processors) {
+        const uvm_page_mask_t *new_residency =
+            &service->per_processor_masks[uvm_id_value(dest)].new_residency;
+        NV_STATUS status;
+
+        if (service->read_duplicate_count) {
+            if (!uvm_page_mask_andnot(pages, new_residency, &service->read_duplicate_mask))
+                continue;
+        }
+        else {
+            uvm_page_mask_copy(pages, new_residency);
+        }
+
+        status = block_make_resident_populate_or_copy(block,
+                                                       retry,
+                                                       service->block_context,
+                                                       dest,
+                                                       service->region,
+                                                       pages,
+                                                       &service->prefetch_hint.prefetch_pages_mask,
+                                                       UVM_MAKE_RESIDENT_CAUSE_REPLAYABLE_FAULT,
+                                                       true);
+        if (status != NV_OK)
+            return status;
+    }
+
+    return NV_OK;
+}
+
 NV_STATUS uvm_va_block_service_locked(uvm_gpu_t *gpu,
                                       uvm_va_block_t *va_block,
                                       uvm_va_block_retry_t *block_retry,
@@ -12136,8 +12226,6 @@ NV_STATUS uvm_va_block_service_locked(uvm_gpu_t *gpu,
 {
     uvm_va_space_t *va_space = uvm_va_block_get_va_space(va_block);
     uvm_processor_id_t processor_id = gpu ? gpu->id : UVM_ID_CPU;
-    uvm_processor_id_t new_residency;
-    NV_STATUS status = NV_OK;
 
     uvm_assert_mutex_locked(&va_block->lock);
     UVM_ASSERT(uvm_hmm_check_context_vma_is_valid(va_block,
@@ -12159,6 +12247,39 @@ NV_STATUS uvm_va_block_service_locked(uvm_gpu_t *gpu,
                                    uvm_va_policy_get_region(va_block, service_context->region),
                                    service_context);
 
+    return uvm_va_block_service_complete_locked(gpu, va_block, block_retry, service_context, false);
+}
+
+NV_STATUS uvm_va_block_service_prepare_ariadne(uvm_va_block_t *block,
+                                                uvm_va_block_retry_t *retry,
+                                                uvm_service_block_context_t *service)
+{
+    uvm_va_space_t *va_space = uvm_va_block_get_va_space(block);
+
+    uvm_assert_mutex_locked(&block->lock);
+    uvm_assert_rwsem_locked_read(&va_space->lock);
+    UVM_ASSERT(!uvm_va_block_is_hmm(block));
+    uvm_va_block_get_prefetch_hint(block,
+                                   uvm_va_policy_get_region(block, service->region),
+                                   service);
+    return block_service_ariadne_populate(block, retry, service);
+}
+
+NV_STATUS uvm_va_block_service_complete_locked(uvm_gpu_t *gpu,
+                                                uvm_va_block_t *va_block,
+                                                uvm_va_block_retry_t *block_retry,
+                                                uvm_service_block_context_t *service_context,
+                                                bool prepared)
+{
+    uvm_processor_id_t processor_id = gpu ? gpu->id : UVM_ID_CPU;
+    uvm_processor_id_t new_residency;
+    NV_STATUS status = NV_OK;
+
+    uvm_assert_mutex_locked(&va_block->lock);
+    // Staging and NUMA placement scratch describe one destination at a time.
+    prepared = prepared && !service_context->read_duplicate_count &&
+               uvm_processor_mask_get_count(&service_context->resident_processors) == 1;
+
     for_each_id_in_mask(new_residency, &service_context->resident_processors) {
         if (uvm_va_block_is_hmm(va_block)) {
             status = uvm_hmm_va_block_service_locked(gpu,
@@ -12172,7 +12293,7 @@ NV_STATUS uvm_va_block_service_locked(uvm_gpu_t *gpu,
             continue;
         }
 
-        status = uvm_va_block_service_copy(processor_id, new_residency, va_block, block_retry, service_context);
+        status = block_service_copy(processor_id, new_residency, va_block, block_retry, service_context, prepared);
         if (status != NV_OK)
             break;
 
@@ -12903,6 +13024,55 @@ NV_STATUS uvm_va_block_read_to_cpu(uvm_va_block_t *va_block,
 // Deferred work item reestablishing accessed by mappings after eviction. On
 // GPUs with access counters enabled, the evicted GPU will also get remote
 // mappings.
+static void block_update_ariadne_mappings(uvm_va_block_t *block,
+                                            uvm_va_block_context_t *context,
+                                            uvm_va_space_t *va_space)
+{
+    uvm_gpu_id_t id;
+
+    for_each_gpu_id_in_mask(id, &va_space->registered_gpus) {
+        uvm_gpu_t *gpu = uvm_gpu_get(id);
+        uvm_va_block_gpu_state_t *state;
+        uvm_tracker_t tracker = UVM_TRACKER_INIT();
+        bool selected;
+        NV_STATUS status = NV_OK;
+
+        uvm_mutex_lock(&block->lock);
+        state = uvm_va_block_gpu_state_get(block, id);
+        if (!state || !uvm_gpu_va_space_get(va_space, gpu)) {
+            uvm_mutex_unlock(&block->lock);
+            continue;
+        }
+
+        uvm_spin_lock(&gpu->pmm.list_lock);
+        selected = state->ariadne_pin_deadline != 0;
+        uvm_spin_unlock(&gpu->pmm.list_lock);
+        if (selected && !state->ariadne_mapped &&
+            !uvm_va_policy_is_read_duplicate(&block->managed_range->policy)) {
+            status = uvm_va_block_set_accessed_by_locked(block,
+                                                         context,
+                                                         id,
+                                                         uvm_va_block_region_from_block(block),
+                                                         &tracker);
+            state->ariadne_mapped = true;
+        }
+        else if (!selected && state->ariadne_mapped) {
+            status = uvm_va_block_unmap(block, context, id, uvm_va_block_region_from_block(block), NULL, &tracker);
+            if (status == NV_OK)
+                state->ariadne_mapped = false;
+        }
+        uvm_mutex_unlock(&block->lock);
+
+        if (status == NV_OK)
+            status = uvm_tracker_wait(&tracker);
+        uvm_tracker_deinit(&tracker);
+        if (status != NV_OK)
+            UVM_ERR_PRINT("ARIADNE mapping update failed for block 0x%llx: %s\n",
+                          block->start,
+                          nvstatusToString(status));
+    }
+}
+
 static void block_add_eviction_mappings(void *args)
 {
     uvm_va_block_t *va_block = (uvm_va_block_t*)args;
@@ -12984,6 +13154,8 @@ static void block_add_eviction_mappings(void *args)
             }
         }
 
+        block_update_ariadne_mappings(va_block, block_context, va_space);
+
         if (status != NV_OK) {
             UVM_ERR_PRINT("Deferred mappings to evicted memory for block [0x%llx, 0x%llx] failed %s, processor %s\n",
                           va_block->start,
@@ -13005,6 +13177,14 @@ done:
 static void block_add_eviction_mappings_entry(void *args)
 {
     UVM_ENTRY_VOID(block_add_eviction_mappings(args));
+}
+
+void uvm_va_block_queue_eviction_mappings(uvm_va_block_t *va_block)
+{
+    // The global queue is drained before VA-space destruction completes.
+    uvm_va_block_retain(va_block);
+    if (!nv_kthread_q_schedule_q_item(&g_uvm_global.global_q, &va_block->eviction_mappings_q_item))
+        uvm_va_block_release_no_destroy(va_block);
 }
 
 NV_STATUS uvm_va_block_evict_chunks(uvm_va_block_t *va_block,
@@ -13165,17 +13345,8 @@ NV_STATUS uvm_va_block_evict_chunks(uvm_va_block_t *va_block,
     // without holding the VA space lock. However, this is fine as
     // block_add_eviction_mappings() reexamines the value with the VA space
     // lock being held.
-    if (accessed_by_set || (gpu->parent->access_counters_supported && uvm_va_space_map_remote_on_eviction(va_space))) {
-        // Always retain the VA block first so that it's safe for the deferred
-        // callback to release it immediately after it runs.
-        uvm_va_block_retain(va_block);
-
-        if (!nv_kthread_q_schedule_q_item(&g_uvm_global.global_q,
-                                          &va_block->eviction_mappings_q_item)) {
-            // And release it if no new callback was scheduled
-            uvm_va_block_release_no_destroy(va_block);
-        }
-    }
+    if (accessed_by_set || (gpu->parent->access_counters_supported && uvm_va_space_map_remote_on_eviction(va_space)))
+        uvm_va_block_queue_eviction_mappings(va_block);
 
     status = uvm_tracker_add_tracker_safe(tracker, &va_block->tracker);
     if (status != NV_OK)

@@ -308,6 +308,13 @@ struct uvm_fault_service_batch_context_struct
     NvU32 num_cached_faults;
 
     NvU32 num_coalesced_faults;
+    NvU64 ariadne_batch_time;
+    NvU64 ariadne_protected_blocks[UVM_ARIADNE_BATCH_BLOCK_LIMIT];
+    NvU32 ariadne_protected_count;
+    NvU64 ariadne_service_start;
+    struct uvm_ariadne_pending_fault *ariadne_pending;
+    struct uvm_ariadne_pending_fault *ariadne_spare;
+    bool ariadne_defer_copy;
 
     // One of the VA spaces in this batch which had fatal faults. If NULL, no
     // faults were fatal. More than one VA space could have fatal faults, but we
@@ -930,8 +937,17 @@ struct uvm_gpu_struct
 
     // Protected by pmm.list_lock across concurrent VA block services.
     uvm_ariadne_sd_window_t ariadne_sd_window;
+    uvm_ariadne_sd_window_t ariadne_sd_change_window;
+    int ariadne_pressure;
     struct list_head ariadne_active_blocks;
+    struct list_head ariadne_pin_candidates;
+    struct list_head ariadne_selected_blocks;
+    struct delayed_work ariadne_unpin_work;
+    NvU32 ariadne_unpin_count_snapshot;
     uvm_ariadne_working_set_t ariadne_working_set;
+    NvU32 ariadne_active_count;
+    NvU32 ariadne_pinned_count;
+    NvU32 ariadne_used_root_count;
     NvU64 ariadne_pin_events;
     NvU64 ariadne_unpin_events;
 

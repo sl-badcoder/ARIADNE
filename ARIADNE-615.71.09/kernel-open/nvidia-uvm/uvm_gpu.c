@@ -948,7 +948,8 @@ static int nv_procfs_read_gpu_info(struct seq_file *s, void *v)
     uvm_gpu_t *gpu = (uvm_gpu_t *)s->private;
     uvm_ariadne_working_set_t working_set;
     NvU64 pre_evictions, pins, unpins;
-    NvU32 sd_tenths;
+    NvU32 sd_tenths, sd_change_tenths, selected_blocks;
+    int pressure;
 
     if (!uvm_down_read_trylock(&g_uvm_global.pm.lock))
         return -EAGAIN;
@@ -960,15 +961,19 @@ static int nv_procfs_read_gpu_info(struct seq_file *s, void *v)
     working_set = gpu->ariadne_working_set;
     working_set.capacity_bytes = gpu->pmm.ariadne.managed_bytes;
     pre_evictions = gpu->pmm.ariadne.pre_evictions;
+    selected_blocks = gpu->ariadne_pinned_count;
     pins = gpu->ariadne_pin_events;
     unpins = gpu->ariadne_unpin_events;
-    sd_tenths = gpu->ariadne_sd_window.count ?
-                10U * gpu->ariadne_sd_window.sum / gpu->ariadne_sd_window.count : 0;
+    sd_tenths = uvm_ariadne_average_sd_tenths(&gpu->ariadne_sd_window);
+    sd_change_tenths = uvm_ariadne_average_sd_tenths(&gpu->ariadne_sd_change_window);
+    pressure = gpu->ariadne_pressure;
     uvm_spin_unlock(&gpu->pmm.list_lock);
     UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE active bytes                    %llu\n", working_set.active_bytes);
     UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE managed capacity bytes          %llu\n", working_set.capacity_bytes);
-    UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE pinned bytes                    %llu\n", working_set.pinned_bytes);
+    UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE selected blocks                 %u\n", selected_blocks);
     UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE average SD (tenths)              %u\n", sd_tenths);
+    UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE average SD change (tenths)       %u\n", sd_change_tenths);
+    UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE pressure                         %d\n", pressure);
     UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE pin events                      %llu\n", pins);
     UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE unpin events                    %llu\n", unpins);
     UVM_SEQ_OR_DBG_PRINT(s, "ARIADNE anticipatory evictions          %llu\n", pre_evictions);

@@ -21,6 +21,7 @@
 
 *******************************************************************************/
 
+#include "uvm_api.h"
 #include "linux/sort.h"
 #include "nv_uvm_interface.h"
 #include "uvm_common.h"
@@ -1154,6 +1155,20 @@ static NV_STATUS preprocess_fault_batch(uvm_parent_gpu_t *parent_gpu,
          cmp_sort_fault_entry_by_va_space_gpu_address_access_type,
          NULL);
 
+    batch_context->ariadne_protected_count = 0;
+    for (i = 0; i < batch_context->num_coalesced_faults; ++i) {
+        NvU64 block_number = ordered_fault_cache[i]->fault_address / UVM_VA_BLOCK_SIZE;
+        NvU32 count = batch_context->ariadne_protected_count;
+
+        // Zero terminates the artifact's fixed list of adjacent unique blocks.
+        if (!block_number || count == UVM_ARIADNE_BATCH_BLOCK_LIMIT)
+            break;
+        if (!count || batch_context->ariadne_protected_blocks[count - 1] != block_number) {
+            batch_context->ariadne_protected_blocks[count] = block_number;
+            ++batch_context->ariadne_protected_count;
+        }
+    }
+
     return NV_OK;
 }
 
@@ -1335,6 +1350,109 @@ static uvm_fault_access_type_t check_fault_access_permissions(uvm_gpu_t *gpu,
     return ret;
 }
 
+typedef struct uvm_ariadne_pending_fault
+{
+    uvm_va_block_t *block;
+    uvm_gpu_t *gpu;
+    uvm_va_space_t *va_space;
+    struct work_struct work;
+    NV_STATUS copy_status;
+    NvU64 prepared_lock_acquisitions;
+    bool copy_completed;
+    uvm_va_block_retry_t retry;
+    uvm_service_block_context_t service;
+} uvm_ariadne_pending_fault_t;
+
+static void ariadne_free_pending_fault(uvm_ariadne_pending_fault_t *pending)
+{
+    uvm_va_block_context_free(pending->service.block_context);
+    uvm_kvfree(pending);
+}
+
+static void ariadne_recycle_pending_fault(uvm_fault_service_batch_context_t *batch,
+                                            uvm_ariadne_pending_fault_t *pending)
+{
+    if (batch->ariadne_spare)
+        ariadne_free_pending_fault(pending);
+    else
+        batch->ariadne_spare = pending;
+}
+
+static void ariadne_copy_pending_fault(uvm_ariadne_pending_fault_t *pending)
+{
+    bool prepared;
+
+    uvm_mutex_lock(&pending->block->lock);
+    // Prepared masks and mappings remain valid if no other block lock owner
+    // ran between the preparation phase and this copy phase.
+    prepared = pending->block->lock.acquisitions == pending->prepared_lock_acquisitions + 1;
+    do {
+        pending->copy_status = uvm_va_block_service_complete_locked(pending->gpu,
+                                                                     pending->block,
+                                                                     &pending->retry,
+                                                                     &pending->service,
+                                                                     prepared);
+        prepared = false;
+    } while (pending->copy_status == NV_ERR_MORE_PROCESSING_REQUIRED);
+    uvm_va_block_retry_deinit(&pending->retry, pending->block);
+    uvm_mutex_unlock(&pending->block->lock);
+    pending->copy_completed = true;
+}
+
+static void ariadne_copy_with_read_locks(uvm_ariadne_pending_fault_t *pending)
+{
+    uvm_va_space_t *va_space = pending->va_space;
+    struct mm_struct *mm = pending->service.block_context->mm;
+
+    // The service thread owns the mapping lifetime and joins this worker
+    // before dropping its read locks. A blocking acquisition here could
+    // deadlock behind a writer waiting for the service thread.
+    if (mm && !uvm_down_read_mmap_trylock(mm))
+        return;
+
+    if (uvm_mutex_trylock(&va_space->read_acquire_write_release_lock)) {
+        bool locked = uvm_down_read_trylock(&va_space->lock);
+
+        uvm_mutex_unlock_out_of_order(&va_space->read_acquire_write_release_lock);
+        if (locked) {
+            ariadne_copy_pending_fault(pending);
+            uvm_va_space_up_read(va_space);
+        }
+    }
+
+    if (mm)
+        uvm_up_read_mmap_lock(mm);
+}
+
+static void ariadne_copy_work(struct work_struct *work)
+{
+    uvm_ariadne_pending_fault_t *pending = container_of(work, uvm_ariadne_pending_fault_t, work);
+
+    UVM_ENTRY_VOID(ariadne_copy_with_read_locks(pending));
+}
+
+static NV_STATUS ariadne_complete_pending_fault(uvm_fault_service_batch_context_t *batch)
+{
+    uvm_ariadne_pending_fault_t *pending = batch->ariadne_pending;
+    NV_STATUS status, tracker_status;
+
+    if (!pending)
+        return NV_OK;
+
+    batch->ariadne_pending = NULL;
+    flush_work(&pending->work);
+    if (!pending->copy_completed)
+        ariadne_copy_pending_fault(pending);
+
+    uvm_mutex_lock(&pending->block->lock);
+    tracker_status = uvm_tracker_add_tracker_safe(&batch->tracker, &pending->block->tracker);
+    uvm_mutex_unlock(&pending->block->lock);
+    status = pending->copy_status;
+    uvm_va_block_release_no_destroy(pending->block);
+    ariadne_recycle_pending_fault(batch, pending);
+    return status == NV_OK ? tracker_status : status;
+}
+
 // We notify the fault event for all faults within the block so that the
 // performance heuristics are updated. Then, all required actions for the block
 // data are performed by the performance heuristics code.
@@ -1354,7 +1472,8 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_va_space_t *gpu_va_spa
                                                   uvm_fault_service_batch_context_t *batch_context,
                                                   NvU32 first_fault_index,
                                                   const bool hmm_migratable,
-                                                  NvU32 *block_faults)
+                                                  NvU32 *block_faults,
+                                                  uvm_ariadne_pending_fault_t *pending)
 {
     NV_STATUS status = NV_OK;
     NvU32 i;
@@ -1488,14 +1607,10 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_va_space_t *gpu_va_spa
                                                 uvm_fault_access_type_to_prot(service_access_type)))
             continue;
 
-        status = uvm_perf_thrashing_ariadne_hint(va_block,
-                                                 block_context->block_context,
-                                                 current_entry->fault_address,
-                                                 gpu,
-                                                 service_access_type,
-                                                 &thrashing_hint);
-        if (status != NV_OK)
-            return status;
+        thrashing_hint = uvm_perf_thrashing_get_hint(va_block,
+                                                      block_context->block_context,
+                                                      current_entry->fault_address,
+                                                      gpu->id);
         if (thrashing_hint.type == UVM_PERF_THRASHING_HINT_TYPE_THROTTLE) {
             // Throttling is implemented by sleeping in the fault handler on
             // the CPU and by continuing to process faults on other pages on
@@ -1516,19 +1631,8 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_va_space_t *gpu_va_spa
             uvm_page_mask_set(&block_context->thrashing_pin_mask, page_index);
         }
 
-        // Preserve demand-source diversity within a coalesced representative.
-        // Do not count authorized, permission-rejected, throttled, speculative,
-        // or retried faults as new sharing observations.
-        if (block_context->num_retries == 0 && service_access_type != UVM_FAULT_ACCESS_TYPE_PREFETCH) {
-            uvm_fault_buffer_entry_t *merged;
-            if (current_entry->fault_access_type <= service_access_type)
-                uvm_perf_ariadne_record_utlb(gpu, va_block, current_entry->fault_source.utlb_id);
-            list_for_each_entry(merged, &current_entry->merged_instances_list, merged_instances_list) {
-                if (merged->fault_access_type != UVM_FAULT_ACCESS_TYPE_PREFETCH &&
-                    merged->fault_access_type <= service_access_type)
-                    uvm_perf_ariadne_record_utlb(gpu, va_block, merged->fault_source.utlb_id);
-            }
-        }
+        if (service_access_type != UVM_FAULT_ACCESS_TYPE_PREFETCH)
+            uvm_perf_ariadne_record_utlb(va_block, current_entry->fault_source.utlb_id);
 
         // Compute new residency and update the masks
         new_residency = uvm_va_block_select_residency(va_block,
@@ -1598,9 +1702,26 @@ static NV_STATUS service_fault_batch_block_locked(uvm_gpu_va_space_t *gpu_va_spa
     // are pages to be serviced
     if (page_fault_count > 0) {
         block_context->region = uvm_va_block_region(first_page_index, last_page_index + 1);
-        status = uvm_va_block_service_locked(gpu, va_block, va_block_retry, block_context);
-        if (status == NV_OK)
-            uvm_perf_ariadne_record_migration(gpu, va_block);
+        uvm_perf_ariadne_sample_sharing(gpu, va_block);
+        if (pending) {
+            uvm_va_block_context_t *scratch = pending->service.block_context;
+
+            scratch->hmm.vma = NULL;
+            scratch->make_resident.dest_nid = block_context->block_context->make_resident.dest_nid;
+            pending->service = *block_context;
+            pending->service.block_context = scratch;
+            status = uvm_va_block_service_prepare_ariadne(va_block, va_block_retry, &pending->service);
+            if (status == NV_OK) {
+                pending->gpu = gpu;
+                pending->va_space = uvm_va_block_get_va_space(va_block);
+                pending->block = va_block;
+                pending->prepared_lock_acquisitions = va_block->lock.acquisitions;
+                uvm_va_block_retain(va_block);
+            }
+        }
+        else {
+            status = uvm_va_block_service_locked(gpu, va_block, va_block_retry, block_context);
+        }
     }
 
     *block_faults = i - first_fault_index;
@@ -1626,10 +1747,47 @@ static NV_STATUS service_fault_batch_block(uvm_gpu_va_space_t *gpu_va_space,
 {
     NV_STATUS status;
     uvm_va_block_retry_t va_block_retry;
-    NV_STATUS tracker_status;
+    NV_STATUS tracker_status, pending_status;
+    uvm_ariadne_pending_fault_t *pending = NULL;
     uvm_gpu_t *gpu = gpu_va_space->gpu;
     uvm_replayable_fault_buffer_t *replayable_faults = &gpu->parent->fault_buffer.replayable;
     uvm_service_block_context_t *fault_block_context = &replayable_faults->block_service_context;
+
+    if (batch_context->ariadne_defer_copy && uvm_perf_fhp &&
+        uvm_pmm_gpu_ariadne_supported(&gpu->pmm) && !uvm_va_block_is_hmm(va_block)) {
+        struct mm_struct *mm = fault_block_context->block_context->mm;
+
+        pending = batch_context->ariadne_spare;
+        batch_context->ariadne_spare = NULL;
+        if (pending) {
+            uvm_va_block_context_init(pending->service.block_context, mm);
+            pending->block = NULL;
+            pending->copy_completed = false;
+        }
+        else {
+            pending = uvm_kvmalloc_zero(sizeof(*pending));
+            if (pending) {
+                INIT_WORK(&pending->work, ariadne_copy_work);
+                pending->service.block_context = uvm_va_block_context_alloc(mm);
+                if (!pending->service.block_context) {
+                    ariadne_free_pending_fault(pending);
+                    pending = NULL;
+                }
+            }
+        }
+    }
+
+    if (!pending || (batch_context->ariadne_pending && batch_context->ariadne_pending->block == va_block)) {
+        status = ariadne_complete_pending_fault(batch_context);
+        if (status != NV_OK) {
+            if (pending)
+                ariadne_recycle_pending_fault(batch_context, pending);
+            return status;
+        }
+    }
+
+    if (batch_context->ariadne_pending)
+        schedule_work(&batch_context->ariadne_pending->work);
 
     fault_block_context->operation = UVM_SERVICE_OPERATION_REPLAYABLE_FAULTS;
     fault_block_context->num_retries = 0;
@@ -1639,14 +1797,45 @@ static NV_STATUS service_fault_batch_block(uvm_gpu_va_space_t *gpu_va_space,
 
     uvm_mutex_lock(&va_block->lock);
 
-    status = UVM_VA_BLOCK_RETRY_LOCKED(va_block, &va_block_retry,
-                                       service_fault_batch_block_locked(gpu_va_space,
-                                                                        va_block,
-                                                                        &va_block_retry,
-                                                                        batch_context,
-                                                                        first_fault_index,
-                                                                        hmm_migratable,
-                                                                        block_faults));
+    if (pending) {
+        uvm_va_block_retry_init(&pending->retry);
+        do {
+            status = service_fault_batch_block_locked(gpu_va_space,
+                                                        va_block,
+                                                        &pending->retry,
+                                                        batch_context,
+                                                        first_fault_index,
+                                                        hmm_migratable,
+                                                        block_faults,
+                                                        pending);
+            if (status == NV_ERR_MORE_PROCESSING_REQUIRED && batch_context->ariadne_pending) {
+                uvm_mutex_unlock(&va_block->lock);
+                pending_status = ariadne_complete_pending_fault(batch_context);
+                uvm_mutex_lock(&va_block->lock);
+                if (pending_status != NV_OK) {
+                    status = pending_status;
+                    break;
+                }
+            }
+        } while (status == NV_ERR_MORE_PROCESSING_REQUIRED);
+
+        if (!pending->block) {
+            uvm_va_block_retry_deinit(&pending->retry, va_block);
+            ariadne_recycle_pending_fault(batch_context, pending);
+            pending = NULL;
+        }
+    }
+    else {
+        status = UVM_VA_BLOCK_RETRY_LOCKED(va_block, &va_block_retry,
+                                          service_fault_batch_block_locked(gpu_va_space,
+                                                                           va_block,
+                                                                           &va_block_retry,
+                                                                           batch_context,
+                                                                           first_fault_index,
+                                                                           hmm_migratable,
+                                                                           block_faults,
+                                                                           NULL));
+    }
 
     tracker_status = uvm_tracker_add_tracker_safe(&batch_context->tracker, &va_block->tracker);
 
@@ -1655,7 +1844,11 @@ static NV_STATUS service_fault_batch_block(uvm_gpu_va_space_t *gpu_va_space,
     if (uvm_va_block_is_hmm(va_block))
         uvm_hmm_migrate_finish(va_block);
 
-    return status == NV_OK? tracker_status: status;
+    pending_status = ariadne_complete_pending_fault(batch_context);
+    batch_context->ariadne_pending = pending;
+    if (status != NV_OK)
+        return status;
+    return pending_status == NV_OK ? tracker_status : pending_status;
 }
 
 typedef enum
@@ -2279,11 +2472,30 @@ static NV_STATUS service_fault_batch(uvm_parent_gpu_t *parent_gpu,
     // faults are serviced. Keep this lifetime shorter than VA-space locks and
     // always drain it before changing GPU/VA-space context.
     uvm_gpu_t *ariadne_batch_gpu = NULL;
+    DECLARE_BITMAP(ariadne_touched, UVM_PARENT_ID_MAX_SUB_PROCESSORS);
+    DECLARE_BITMAP(ariadne_serviced, UVM_PARENT_ID_MAX_SUB_PROCESSORS);
+    unsigned long sub_processor;
+    bool regular_batch = service_mode == FAULT_SERVICE_MODE_REGULAR;
 
+    bitmap_zero(ariadne_touched, UVM_PARENT_ID_MAX_SUB_PROCESSORS);
+    bitmap_zero(ariadne_serviced, UVM_PARENT_ID_MAX_SUB_PROCESSORS);
+    for (i = 0; i < batch_context->num_coalesced_faults; ++i) {
+        uvm_gpu_t *gpu = batch_context->ordered_fault_cache[i]->gpu;
+
+        if (!gpu)
+            continue;
+
+        sub_processor = uvm_id_sub_processor_index(gpu->id);
+        if (!test_bit(sub_processor, ariadne_touched) && uvm_pmm_gpu_ariadne_batch_enter(&gpu->pmm))
+            __set_bit(sub_processor, ariadne_touched);
+    }
+    UVM_ASSERT(!batch_context->ariadne_pending);
+    batch_context->ariadne_defer_copy = regular_batch && !replay_per_va_block && !parent_gpu->ats_supported;
     ats_invalidate->tlb_batch_pending = false;
 
     for (i = 0; i < batch_context->num_coalesced_faults;) {
         NvU32 block_faults;
+        bool pre_evict_scheduled = false;
         uvm_fault_buffer_entry_t *current_entry = batch_context->ordered_fault_cache[i];
         uvm_fault_utlb_info_t *utlb = &batch_context->utlbs[current_entry->fault_source.utlb_id];
         uvm_gpu_va_space_t *gpu_va_space;
@@ -2291,6 +2503,10 @@ static NV_STATUS service_fault_batch(uvm_parent_gpu_t *parent_gpu,
         UVM_ASSERT(current_entry->va_space);
 
         if (current_entry->va_space != va_space) {
+            status = ariadne_complete_pending_fault(batch_context);
+            if (status != NV_OK)
+                goto fail;
+
             if (ariadne_batch_gpu) {
                 uvm_pmm_gpu_ariadne_batch_end(&ariadne_batch_gpu->pmm);
                 ariadne_batch_gpu = NULL;
@@ -2359,10 +2575,26 @@ static NV_STATUS service_fault_batch(uvm_parent_gpu_t *parent_gpu,
         }
 
         if (ariadne_batch_gpu != current_entry->gpu) {
+            status = ariadne_complete_pending_fault(batch_context);
+            if (status != NV_OK)
+                goto fail;
+
             if (ariadne_batch_gpu)
                 uvm_pmm_gpu_ariadne_batch_end(&ariadne_batch_gpu->pmm);
             ariadne_batch_gpu = current_entry->gpu;
             uvm_pmm_gpu_ariadne_batch_begin(&ariadne_batch_gpu->pmm, batch_context);
+
+        }
+
+        if (regular_batch && uvm_pmm_gpu_ariadne_supported(&ariadne_batch_gpu->pmm)) {
+            uvm_va_block_t *existing;
+
+            if (uvm_perf_fhp &&
+                uvm_va_block_find(va_space, current_entry->fault_address, &existing) == NV_OK &&
+                !uvm_va_block_is_hmm(existing))
+                atomic64_set(&existing->ariadne_last_migration, batch_context->ariadne_batch_time);
+
+            pre_evict_scheduled = uvm_pmm_gpu_ariadne_pre_evict(&ariadne_batch_gpu->pmm);
         }
 
         status = service_fault_batch_dispatch(va_space,
@@ -2372,8 +2604,18 @@ static NV_STATUS service_fault_batch(uvm_parent_gpu_t *parent_gpu,
                                               &block_faults,
                                               replay_per_va_block,
                                               hmm_migratable);
+        if (pre_evict_scheduled)
+            uvm_pmm_gpu_ariadne_wait_pre_evict(&ariadne_batch_gpu->pmm);
+
         // TODO: Bug 3900733: clean up locking in service_fault_batch().
         if (status == NV_WARN_MORE_PROCESSING_REQUIRED || status == NV_WARN_MISMATCHED_TARGET) {
+            NV_STATUS pending_status = ariadne_complete_pending_fault(batch_context);
+
+            if (pending_status != NV_OK) {
+                status = pending_status;
+                goto fail;
+            }
+
             if (ariadne_batch_gpu) {
                 uvm_pmm_gpu_ariadne_batch_end(&ariadne_batch_gpu->pmm);
                 ariadne_batch_gpu = NULL;
@@ -2392,6 +2634,7 @@ static NV_STATUS service_fault_batch(uvm_parent_gpu_t *parent_gpu,
         if (status != NV_OK)
             goto fail;
 
+        __set_bit(uvm_id_sub_processor_index(ariadne_batch_gpu->id), ariadne_serviced);
         hmm_migratable = true;
         i += block_faults;
 
@@ -2415,11 +2658,42 @@ static NV_STATUS service_fault_batch(uvm_parent_gpu_t *parent_gpu,
     }
 
 fail:
+    if (batch_context->ariadne_pending) {
+        NV_STATUS pending_status = ariadne_complete_pending_fault(batch_context);
+
+        if (status == NV_OK)
+            status = pending_status;
+    }
+    batch_context->ariadne_defer_copy = false;
     if (ariadne_batch_gpu)
         uvm_pmm_gpu_ariadne_batch_end(&ariadne_batch_gpu->pmm);
     if (va_space) {
         uvm_va_space_up_read(va_space);
         uvm_va_space_mm_release_unlock(va_space, mm);
+    }
+
+    if (regular_batch && status == NV_OK && !batch_context->fatal_va_space) {
+        bool mappings_queued = false;
+
+        // GPU removal drains this parent's fault bottom half before freeing
+        // a child GPU or deinitializing its PMM.
+        for_each_set_bit(sub_processor, ariadne_serviced, UVM_PARENT_ID_MAX_SUB_PROCESSORS) {
+            uvm_gpu_t *gpu = READ_ONCE(parent_gpu->gpus[sub_processor]);
+
+            if (test_bit(sub_processor, parent_gpu->valid_gpus))
+                mappings_queued |= uvm_pmm_gpu_ariadne_batch_commit(&gpu->pmm);
+        }
+
+        // Mapping callbacks take the VA-space and mmap locks. Drain them
+        // before replay, after dropping the read locks used for servicing.
+        if (mappings_queued)
+            nv_kthread_q_flush(&g_uvm_global.global_q);
+    }
+
+    for_each_set_bit(sub_processor, ariadne_touched, UVM_PARENT_ID_MAX_SUB_PROCESSORS) {
+        uvm_gpu_t *gpu = READ_ONCE(parent_gpu->gpus[sub_processor]);
+
+        uvm_pmm_gpu_ariadne_batch_finish(&gpu->pmm);
     }
 
     return status;
@@ -2950,10 +3224,12 @@ void uvm_parent_gpu_service_replayable_faults(uvm_parent_gpu_t *parent_gpu)
     uvm_replayable_fault_buffer_t *replayable_faults = &parent_gpu->fault_buffer.replayable;
     uvm_fault_service_batch_context_t *batch_context = &replayable_faults->batch_service_context;
 
+    batch_context->ariadne_service_start = nv_ktime_get_raw_ns();
     uvm_tracker_init(&batch_context->tracker);
 
     // Process all faults in the buffer
     while (1) {
+        batch_context->ariadne_batch_time = nv_ktime_get_raw_ns();
         if (num_throttled >= uvm_perf_fault_max_throttle_per_service ||
             num_batches >= uvm_perf_fault_max_batches_per_service) {
             break;
@@ -3058,6 +3334,11 @@ void uvm_parent_gpu_service_replayable_faults(uvm_parent_gpu_t *parent_gpu)
         status = push_replay_on_parent_gpu(parent_gpu, UVM_FAULT_REPLAY_TYPE_START, batch_context);
 
     uvm_tracker_deinit(&batch_context->tracker);
+    UVM_ASSERT(!batch_context->ariadne_pending);
+    if (batch_context->ariadne_spare) {
+        ariadne_free_pending_fault(batch_context->ariadne_spare);
+        batch_context->ariadne_spare = NULL;
+    }
 
     if (status != NV_OK)
         UVM_DBG_PRINT("Error servicing replayable faults on GPU: %s\n", uvm_parent_gpu_name(parent_gpu));
